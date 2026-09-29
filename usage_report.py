@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GenAI gateway usage report"""
+"""GenAI gateway usage report (using /spend/logs/v2 aggregation)"""
 
 import json
 import os
@@ -147,17 +147,31 @@ def merge_by_canonical(spend_dict):
     return merged
 
 
-# ----------------------------- spend via /spend/logs (original fallback) -----------------------------
-def fetch_user_logs(token, uid):
-    resp = api_get(f"/spend/logs?user_id={uid}", token)
-    if isinstance(resp, dict) and "_error" in resp:
-        return [], False
-    rows = resp if isinstance(resp, list) else resp.get("data", resp.get("logs", []))
-    if not isinstance(rows, list):
-        return [], False
+# ----------------------------- spend from /spend/logs/v2 -----------------------------
+def fetch_user_logs(token, uid, start_date, end_date, page_size=100):
+    """Fetch this user's spend-log rows from /spend/logs/v2 (paginated).
+    Returns (rows, ok). ok=False if the endpoint errors/times out."""
+    rows = []
+    page = 1
+    while True:
+        path = (f"/spend/logs/v2?user_id={uid}"
+                f"&start_date={start_date}&end_date={end_date}"
+                f"&page={page}&page_size={page_size}")
+        resp = api_get(path, token)
+        if isinstance(resp, dict) and "_error" in resp:
+            return [], False
+        page_rows = (resp.get("data", resp.get("logs", []))
+                     if isinstance(resp, dict) else resp)
+        if not isinstance(page_rows, list) or not page_rows:
+            break
+        rows.extend(page_rows)
+        if len(page_rows) < page_size:
+            break
+        page += 1
     return rows, True
 
 def sum_logs(rows, team_id=None, since_dt=None):
+    """Sum spend in rows, optionally filtered by team_id and/or since_dt."""
     total = 0.0
     for r in rows:
         if not isinstance(r, dict):
@@ -171,6 +185,7 @@ def sum_logs(rows, team_id=None, since_dt=None):
     return total
 
 def sum_logs_by_model(rows, team_id=None, since_dt=None):
+    """Sum spend per model, optionally filtered by team_id and/or since_dt."""
     totals = {}
     for r in rows:
         if not isinstance(r, dict):
@@ -185,19 +200,6 @@ def sum_logs_by_model(rows, team_id=None, since_dt=None):
             continue
         totals[model] = totals.get(model, 0.0) + (r.get("spend", 0) or 0)
     return totals
-
-
-# ----------------------------- spend via /spend/report (new, if available) -----------------------------
-def spend_report(token, **params):
-    qs = "&".join(f"{k}={v}" for k, v in params.items() if v is not None)
-    resp = api_get(f"/spend/report?{qs}", token)
-    if isinstance(resp, dict) and "_error" in resp:
-        return [], False
-    rows = resp if isinstance(resp, list) else resp.get("data", resp.get("results", []))
-    return (rows if isinstance(rows, list) else []), True
-
-def total_from_report(rows):
-    return sum(r.get("total_spend") or r.get("spend") or r.get("total") or 0 for r in rows)
 
 
 # ------------------------------- main -------------------------------
@@ -225,28 +227,27 @@ def main():
 
     info = key_resp.get("info", {})
     uid = info.get("user_id")
-    user_email = info.get("user_email") or info.get("email")
     key_team_id = info.get("team_id")
     key_spend = info.get("spend") or 0
+
+    # ---- user creation date from /v2/user/info (authoritative) ----
     created_at = info.get("created_at")
     if uid:
-        ur = api_get(f"/user/info?user_id={uid}", api_key)
-        user = ur if "_error" not in ur else {}
-        user_info = user.get("user_info", user)
-        created_at = user_info.get("created_at") or created_at
+        ur = api_get(f"/v2/user/info?user_id={uid}", api_key)
+        if "_error" not in ur and isinstance(ur, dict):
+            user_info = ur.get("user_info", ur)
+            created_at = user_info.get("created_at") or created_at
 
     # ---- available models ----
     models_resp = api_get("/v1/models", api_key)
     available_models = [m.get("id") for m in (models_resp.get("data") or []) if m.get("id")]
 
-    # ---- governing team: try /v2/team/info, fall back to /team/info ----
+    # ---- governing team ----
     team = {}
     gov_budget = None
     has_cycle = False
     if key_team_id:
-        tr = api_get(f"/v2/team/info?team_id={key_team_id}", api_key)
-        if "_error" in tr:
-            tr = api_get(f"/team/info?team_id={key_team_id}", api_key)
+        tr = api_get(f"/team/info?team_id={key_team_id}", api_key)
         team = tr.get("team_info", tr) if "_error" not in tr else {}
         gov_budget = team.get("max_budget")
         has_cycle = bool(team.get("budget_duration") or team.get("budget_reset_at"))
@@ -267,84 +268,56 @@ def main():
     if key_reset is None:
         key_reset = team.get("budget_reset_at")
 
-    # ---- enumerate teams: try /v2/team/list (or /team/list) once ----
+    # ---- enumerate teams ----
     team_ids = set([key_team_id] if key_team_id else [])
     teams = []
-    teams_resp = api_get("/v2/team/list", api_key)
-    if "_error" in teams_resp:
-        teams_resp = api_get("/team/list", api_key)
-    if "_error" not in teams_resp:
-        for t in (teams_resp.get("data") or teams_resp.get("teams") or []):
-            if isinstance(t, dict):
-                t["resolved_team_id"] = t.get("team_id")
-                teams.append(t)
-    # fallback: loop per team id (original behaviour)
-    if not teams:
-        for tid in sorted(team_ids):
-            tr = api_get(f"/team/info?team_id={tid}", api_key)
-            obj = tr.get("team_info", tr) if "_error" not in tr else {}
-            obj["resolved_team_id"] = tid
-            teams.append(obj)
+    for tid in sorted(team_ids):
+        tr = api_get(f"/team/info?team_id={tid}", api_key)
+        obj = tr.get("team_info", tr) if "_error" not in tr else {}
+        obj["resolved_team_id"] = tid
+        teams.append(obj)
 
-    # ---- compute the cycle window once ----
-    correct_reset = next_month_first(key_reset) if key_reset else None
-    since = cycle_start_floor(correct_reset) if correct_reset else None
-    if since and since > datetime.now(tz=timezone.utc):
-        since = None
+    # ---- compute date windows once ----
+    now = datetime.now(tz=timezone.utc)
+    end_date = now + timedelta(days=1)  # tomorrow, so same-day spend is included
     team_since = cycle_start(team.get("budget_reset_at"), team.get("budget_duration")) if key_team_id else None
+    correct_reset = next_month_first(key_reset) if key_reset else None
+    since = cycle_start_floor(correct_reset) if key_reset else None
+    if since and since > now:
+        since = None
+    # lifetime start = user account creation date (covers all keys, all-time)
+    lifetime_start = to_dt(created_at) or now
+    if lifetime_start > now:
+        lifetime_start = now  # safety clamp
 
-    # ---- spend: prefer /spend/report, fall back to /spend/logs ----
+    def fmt_date(dt):
+        return dt.strftime("%Y-%m-%d") if dt else None
+
+    # ---- spend via /spend/logs/v2 (one fetch per window) ----
     my_team_spend = my_member_spend = lifetime_spend = None
     model_cycle_spend = {}
     model_lifetime_spend = {}
 
-    report, r_ok = spend_report(api_key)
-    if r_ok and report:
-        # server did the grouping; lifetime = total of all rows
-        lifetime_spend = total_from_report(report)
-        # per-model lifetime: group by 'model' key if present
-        by_model = {}
-        for r in report:
-            mdl = r.get("model") or r.get("model_id")
-            if mdl:
-                by_model[mdl] = by_model.get(mdl, 0.0) + (r.get("total_spend") or r.get("spend") or r.get("total") or 0)
-        model_lifetime_spend = merge_by_canonical(by_model)
+    if uid:
+        # member cycle spend (since -> tomorrow)
+        member_rows, ok1 = fetch_user_logs(api_key, uid, fmt_date(since), fmt_date(end_date)) if since else ([], False)
+        if ok1:
+            my_member_spend = sum_logs(member_rows, team_id=key_team_id, since_dt=since)
+            model_cycle_spend = merge_by_canonical(sum_logs_by_model(member_rows, team_id=key_team_id, since_dt=since))
 
-        # member / team cycle spend: request with team_id filter + start_date if supported
-        if key_team_id:
-            start_s = since.strftime("%Y-%m-%d") if since else None
-            cyc_report, c_ok = spend_report(api_key, team_id=key_team_id, start_date=start_s)
-            if c_ok:
-                my_member_spend = total_from_report(cyc_report)
-                c_by_model = {}
-                for r in cyc_report:
-                    mdl = r.get("model") or r.get("model_id")
-                    if mdl:
-                        c_by_model[mdl] = c_by_model.get(mdl, 0.0) + (r.get("total_spend") or r.get("spend") or r.get("total") or 0)
-                model_cycle_spend = merge_by_canonical(c_by_model)
-            # team cycle spend: report without start_date = current cycle by team
-            my_team_spend = my_member_spend
-        else:
-            my_team_spend = my_member_spend = lifetime_spend
+        # team cycle spend (team_since -> tomorrow)
+        team_rows, ok2 = fetch_user_logs(api_key, uid, fmt_date(team_since), fmt_date(end_date)) if team_since else ([], False)
+        my_team_spend = sum_logs(team_rows, team_id=key_team_id, since_dt=team_since) if ok2 else None
 
-    if my_member_spend is None and uid:
-        # ---- fallback: original /spend/logs + local summing ----
-        log_rows, logs_ok = [], False
-        for _ in range(3):
-            log_rows, logs_ok = fetch_user_logs(api_key, uid)
-            if logs_ok:
-                break
-            time.sleep(2)
-        if logs_ok:
-            my_team_spend = sum_logs(log_rows, team_id=key_team_id, since_dt=team_since)
-            my_member_spend = sum_logs(log_rows, team_id=key_team_id, since_dt=since)
-            lifetime_spend = sum_logs(log_rows, team_id=None, since_dt=None)
-            model_cycle_spend = merge_by_canonical(sum_logs_by_model(log_rows, team_id=key_team_id, since_dt=since))
-            model_lifetime_spend = merge_by_canonical(sum_logs_by_model(log_rows, team_id=None, since_dt=None))
+        # lifetime spend (user creation -> tomorrow)
+        life_rows, ok3 = fetch_user_logs(api_key, uid, fmt_date(lifetime_start), fmt_date(end_date))
+        if ok3:
+            lifetime_spend = sum_logs(life_rows, team_id=None, since_dt=None)
+            model_lifetime_spend = merge_by_canonical(sum_logs_by_model(life_rows, team_id=None, since_dt=None))
 
     models = info.get("models") or []
 
-    # ============================ render (identical to original) ============================
+    # ============================ render ============================
     line = "=" * 55
     print(line)
     print("            GenAI Gateway — API Key Usage Report")
