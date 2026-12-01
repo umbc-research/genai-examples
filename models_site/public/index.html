@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  <title>LiteLLM model catalog</title>
+
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: Arial, Helvetica, sans-serif;
+      color: #111827;
+      background: #ffffff;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 20px 4px;
+      font-size: 14px;
+    }
+
+    main {
+      width: min(100%, 1200px);
+      margin: 0 auto;
+    }
+
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 24px;
+      margin-bottom: 10px;
+    }
+
+    h1 {
+      margin: 8px 0 3px;
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .subtitle {
+      color: #52657e;
+      font-size: 12px;
+    }
+
+    .controls {
+      display: grid;
+      gap: 8px;
+      width: min(330px, 100%);
+    }
+
+    input,
+    select {
+      height: 37px;
+      padding: 0 10px;
+      border: 1px solid #dce2e9;
+      border-radius: 9px;
+      background: #f5f6f8;
+      color: #202a37;
+      font: inherit;
+    }
+
+    input {
+      width: 100%;
+    }
+
+    select {
+      width: 136px;
+      cursor: pointer;
+    }
+
+    input:focus,
+    select:focus,
+    button:focus-visible {
+      outline: 2px solid #3775ee;
+      outline-offset: 2px;
+    }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0;
+    }
+
+    .filter {
+      padding: 7px 10px;
+      border: 1px solid #e0e5eb;
+      border-radius: 999px;
+      background: #eef1f5;
+      color: #52657e;
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .filter.active {
+      border-color: #3374ef;
+      background: #3374ef;
+      color: white;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid #dfe4eb;
+      border-radius: 10px;
+      background: #f6f7f9;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    th,
+    td {
+      padding: 9px 11px;
+      border-bottom: 1px solid #e0e5eb;
+    }
+
+    th {
+      color: #344e73;
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+
+    td {
+      font-size: 13px;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    tbody tr:hover {
+      background: #edf2f9;
+    }
+
+    .number {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .muted {
+      color: #718096;
+    }
+
+    .message {
+      padding: 20px 12px;
+      text-align: center;
+      color: #52657e;
+    }
+
+    @media (max-width: 600px) {
+      body {
+        padding: 16px 12px;
+      }
+
+      .header {
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .controls {
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <main>
+    <div class="header">
+      <div>
+        <h1>LiteLLM model catalog</h1>
+        <div class="subtitle" id="subtitle">Loading models…</div>
+      </div>
+
+      <div class="controls">
+        <input
+          id="search"
+          type="search"
+          placeholder="Filter models, providers..."
+          aria-label="Filter models and providers"
+        >
+
+        <select id="sort" aria-label="Sort models">
+          <option value="name">Name</option>
+          <option value="provider">Provider</option>
+          <option value="context">Context: largest first</option>
+          <option value="inputCost">Input cost: lowest first</option>
+          <option value="outputCost">Output cost: lowest first</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="filters" id="filters" aria-label="Filter by provider"></div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Model</th>
+            <th scope="col">Provider</th>
+            <th scope="col" class="number">Context</th>
+            <th scope="col" class="number">Max out</th>
+            <th scope="col" class="number">In $/1M</th>
+            <th scope="col" class="number">Out $/1M</th>
+            <th scope="col">Tools</th>
+          </tr>
+        </thead>
+        <tbody id="rows">
+          <tr>
+            <td colspan="7" class="message">Loading models…</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <script>
+
+    const search = document.querySelector("#search");
+    const sort = document.querySelector("#sort");
+    const filters = document.querySelector("#filters");
+    const rows = document.querySelector("#rows");
+    const subtitle = document.querySelector("#subtitle");
+
+    let models = [];
+    let selectedProvider = "All";
+    let updatedAt = null;
+
+    const numberFormat = new Intl.NumberFormat();
+
+    function formatNumber(value) {
+      return value === null ? "—" : numberFormat.format(value);
+    }
+
+    function formatCost(value) {
+      if (value === null) return "—";
+
+      // LiteLLM reports cost per token; the table shows cost per 1M tokens.
+      const perMillion = value * 1_000_000;
+
+      return "$" + perMillion.toLocaleString(undefined, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 4
+      });
+    }
+
+    function addCell(row, value, className = "") {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      cell.className = className;
+      row.appendChild(cell);
+    }
+
+    function showMessage(message) {
+      rows.replaceChildren();
+
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 7;
+      cell.className = "message";
+      cell.textContent = message;
+      row.appendChild(cell);
+      rows.appendChild(row);
+    }
+
+    function renderFilters() {
+      const counts = new Map();
+
+      for (const model of models) {
+        counts.set(model.provider, (counts.get(model.provider) || 0) + 1);
+      }
+
+      const providers = [
+        ["All", models.length],
+        ...[...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+      ];
+
+      filters.replaceChildren();
+
+      for (const [provider, count] of providers) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "filter" +
+          (selectedProvider === provider ? " active" : "");
+        button.textContent = `${provider} ${count}`;
+        button.setAttribute(
+          "aria-pressed",
+          String(selectedProvider === provider)
+        );
+
+        button.addEventListener("click", () => {
+          selectedProvider = provider;
+          renderFilters();
+          renderRows();
+        });
+
+        filters.appendChild(button);
+      }
+    }
+
+    function compareNumbers(a, b, direction = 1) {
+      // Keep missing values at the end in either sort direction.
+      if (a === null && b === null) return 0;
+      if (a === null) return 1;
+      if (b === null) return -1;
+      return (a - b) * direction;
+    }
+
+    function renderRows() {
+      const query = search.value.trim().toLowerCase();
+
+      const visible = models.filter((model) => {
+        const matchesProvider =
+          selectedProvider === "All" ||
+          model.provider === selectedProvider;
+
+        const matchesSearch =
+          model.name.toLowerCase().includes(query) ||
+          model.provider.toLowerCase().includes(query);
+
+        return matchesProvider && matchesSearch;
+      });
+
+      visible.sort((a, b) => {
+        switch (sort.value) {
+          case "provider":
+            return a.provider.localeCompare(b.provider) ||
+              a.name.localeCompare(b.name);
+          case "context":
+            return compareNumbers(a.context, b.context, -1);
+          case "inputCost":
+            return compareNumbers(a.inputCost, b.inputCost);
+          case "outputCost":
+            return compareNumbers(a.outputCost, b.outputCost);
+          default:
+            return a.name.localeCompare(b.name);
+        }
+      });
+
+      const updated = updatedAt
+        ? new Date(updatedAt).toLocaleString()
+        : "unknown";
+
+      subtitle.textContent =
+        `${visible.length} of ${models.length} models · updated ${updated}`;
+
+      if (visible.length === 0) {
+        showMessage("No models match your filters.");
+        return;
+      }
+
+      rows.replaceChildren();
+      const fragment = document.createDocumentFragment();
+
+      for (const model of visible) {
+        const row = document.createElement("tr");
+
+        addCell(row, model.name);
+        addCell(row, model.provider);
+        addCell(row, formatNumber(model.context), "number");
+        addCell(row, formatNumber(model.maxOutput), "number");
+        addCell(row, formatCost(model.inputCost), "number");
+        addCell(row, formatCost(model.outputCost), "number");
+        addCell(
+          row,
+          model.tools === null ? "—" : model.tools ? "Yes" : "No",
+          model.tools === null ? "muted" : ""
+        );
+
+        fragment.appendChild(row);
+      }
+
+      rows.appendChild(fragment);
+    }
+
+    async function loadModels() {
+      try {
+        const response = await fetch("./models.json");
+
+        if (!response.ok) {
+          throw new Error("Request failed");
+        }
+
+        const data = await response.json();
+        models = data.models;
+        updatedAt = data.updatedAt;
+
+        renderFilters();
+        renderRows();
+      } catch {
+        subtitle.textContent = "Catalog unavailable";
+        showMessage("Could not load models. Please try again later.");
+      }
+    }
+
+    search.addEventListener("input", renderRows);
+    sort.addEventListener("change", renderRows);
+
+    loadModels();
+  </script>
+</body>
+</html>
