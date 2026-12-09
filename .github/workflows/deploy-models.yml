@@ -5,7 +5,7 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    # Update once a day at 06:00 UTC
+    # Updates every hour
     - cron: "0 * * * *"
 
 permissions:
