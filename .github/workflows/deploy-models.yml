@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
   schedule:
     # Update once a day at 06:00 UTC
-    - cron: "0 6 * * *"
+    - cron: "0 * * * *"
 
 permissions:
   contents: read
