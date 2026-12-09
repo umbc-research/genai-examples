@@ -73,7 +73,7 @@ def main():
         sys.exit(1)
 
     request = Request(
-        f"{base_url}/model/info",
+        f"{base_url}/v2/model/info",
         headers={
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
