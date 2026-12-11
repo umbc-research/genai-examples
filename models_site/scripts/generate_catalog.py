@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 
 def number_or_none(value):
@@ -72,40 +73,58 @@ def main():
         print("Missing LITELLM_BASE_URL or LITELLM_API_KEY.", file=sys.stderr)
         sys.exit(1)
 
-    request = Request(
-        f"{base_url}/v2/model/info",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-        },
-    )
+    all_items = []
+    page = 1
+    total_pages = 1
 
-    try:
-        with urlopen(request, timeout=30) as response:
-            data = json.load(response)
-    except HTTPError as error:
-        # Don't print the response body, which could contain sensitive data.
-        print(f"LiteLLM request failed with HTTP {error.code}.", file=sys.stderr)
-        sys.exit(1)
-    except (URLError, TimeoutError, json.JSONDecodeError):
-        print("Could not retrieve or parse the LiteLLM catalog.", file=sys.stderr)
-        sys.exit(1)
+    while page <= total_pages:
+        query = urlencode({"page": page, "size": 50})
+        request = Request(
+            f"{base_url}/v2/model/info?{query}",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+            },
+        )
 
-    items = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        print("Unexpected LiteLLM response format.", file=sys.stderr)
+        try:
+            with urlopen(request, timeout=30) as response:
+                data = json.load(response)
+        except HTTPError as error:
+            print(f"LiteLLM request failed with HTTP {error.code}.", file=sys.stderr)
+            sys.exit(1)
+        except (URLError, TimeoutError, json.JSONDecodeError):
+            print("Could not retrieve or parse the LiteLLM catalog.", file=sys.stderr)
+            sys.exit(1)
+
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            print("Unexpected LiteLLM response format.", file=sys.stderr)
+            sys.exit(1)
+
+        # Verify the endpoint accepted the requested page number.
+        if data.get("current_page") != page:
+            print(
+                f"Expected page {page}, got {data.get('current_page')}. "
+                "Check LiteLLM's pagination parameter names.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        all_items.extend(items)
+        total_pages = data.get("total_pages", 1)
+        page += 1
+
+    if not all_items:
+        print("LiteLLM returned an empty model catalog; refusing to publish.", file=sys.stderr)
         sys.exit(1)
 
     catalog = {
-        "models": [
-            normalize_model(item)
-            for item in items
-            if isinstance(item, dict)
-        ],
+        "models": [normalize_model(item) for item in all_items],
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
 
-    output = Path("models_site/public/models.json")
+    output = Path("public/models.json")
     output.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
 
     print(f"Generated catalog with {len(catalog['models'])} models.")
