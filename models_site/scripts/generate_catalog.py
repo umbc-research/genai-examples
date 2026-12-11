@@ -124,7 +124,8 @@ def main():
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
 
-    output = Path("public/models.json")
+    output = Path(__file__).resolve().parents[1] / "public" / "models.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
 
     print(f"Generated catalog with {len(catalog['models'])} models.")
